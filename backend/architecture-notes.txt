@@ -1,0 +1,174 @@
+CONTENT BROADCASTING SYSTEM – ARCHITECTURE NOTES
+=================================================
+
+This document explains the design decisions behind the backend. The goal of the
+service is simple: teachers upload subject-based content, principals approve
+it, and students fetch the currently-live content for any teacher through a
+public endpoint that respects per-content scheduling and rotation.
+
+1. AUTHENTICATION & RBAC FLOW
+-----------------------------
+- Authentication is JWT-based. On `POST /api/auth/login` we verify the user
+  with bcrypt (cost 10) and sign a JWT containing `{ sub, role, email, name }`.
+- Every protected route runs `requireAuth`, which strips the Bearer token,
+  verifies it with the shared secret, and attaches `req.user`.
+- Authorization is enforced via a tiny `requireRole(...roles)` middleware that
+  rejects requests whose `req.user.role` is not in the allow-list.
+- The roles are strictly separated:
+    Principal: approves / rejects, sees all content, owns analytics.
+    Teacher:   uploads, lists own content, deletes own content.
+- No role bleed: a teacher cannot approve, a principal cannot upload via the
+  teacher-only `/api/content/upload` route.
+- Public endpoints (`/content/live/:teacherId`) are unauthenticated by design,
+  but rate-limited per IP+teacher and cached behind Redis (best-effort).
+
+2. SUBJECT-BASED SYSTEM DESIGN
+------------------------------
+- Subject is just a normalised string (lowercase, trimmed) on every content
+  row. We don't pre-define a fixed enum because schools want flexibility
+  ("history", "geography", "moral_science", …).
+- For each subject, the system lazily creates a row in `content_slots` the
+  first time it is encountered. The slot row exists only to anchor the
+  rotation namespace and let us list "all subjects we know about".
+- The `content_schedule` table holds (content_id, slot_id, rotation_order,
+  duration). When a piece of content is approved we upsert a schedule row.
+  When it is rejected/deleted we remove the row. Each subject's rotation is
+  independent of every other subject's.
+
+3. UPLOAD HANDLING APPROACH
+---------------------------
+- Multer is configured with `memoryStorage()` so the buffer can be routed to
+  either local disk or S3 without writing twice.
+- File filtering is a strict allow-list (jpg / png / gif by extension AND
+  mime-type) plus a `fileSize` limit driven by `MAX_FILE_SIZE_MB`.
+- The pluggable `saveUpload()` writes the file:
+    UPLOAD_DRIVER=local → ./uploads/<timestamp>-<uuid>.ext  (served at /uploads/*)
+    UPLOAD_DRIVER=s3    → PutObject to S3, returns the public URL.
+- Both code paths return `{ filePath, fileUrl }` which the DB stores so the
+  client (or student app) gets a single resolvable URL.
+- 413 is returned on size violations, 400 on type violations.
+
+4. APPROVAL WORKFLOW DESIGN
+---------------------------
+- New uploads are inserted with `status = 'pending'`.
+- The lifecycle string set is `{uploaded, pending, approved, rejected}`. We
+  default to `pending` because it's the state the principal cares about; the
+  spec's "uploaded" stage is preserved for reference but our flow collapses
+  it into pending (no implementation difference).
+- `POST /api/content/:id/approve` flips the row to `approved`, stamps
+  `approved_by` + `approved_at`, optionally overrides `rotation_minutes`, and
+  upserts the schedule row so the rotation engine can pick it up immediately.
+- `POST /api/content/:id/reject` requires a non-empty `reason`, flips the
+  status to `rejected`, and removes any schedule binding so the rotation
+  engine instantly forgets about it.
+- The approval and rejection routes are guarded by `requireRole('principal')`.
+
+5. SCHEDULING / ROTATION LOGIC  (the most important part)
+---------------------------------------------------------
+- The engine is a *pure function* of database state plus the current wall
+  clock. There are no background timers. On every public hit we:
+    1. Load all `approved` content for the requested teacher.
+    2. Filter to those inside their `[start_time, end_time]` window
+       (treating null start/end as -∞ / +∞ respectively, BUT a content with
+       *both* unset is still scheduled because the spec says it becomes
+       eligible the moment it is approved – the teacher can opt out by
+       leaving start_time in the future).
+    3. Group by subject.
+    4. Within each subject, sort by `rotation_order` then `created_at`.
+    5. Compute the per-subject loop length L = sum(durations).
+    6. Anchor the loop on the earliest `approved_at` (deterministic across
+       restarts) and pick the item whose cumulative window covers
+       (now - anchor) mod L.
+- Per-content `rotation_minutes` defaults to 5 (matching the spec example).
+- Each subject rotates independently: maths can be on item B while science is
+  on item X. The response groups them so a student client can render multiple
+  subject panels on one screen.
+- Edge cases handled:
+    * No approved content for the teacher  → empty subjects array, message
+      "No content available".
+    * Approved but outside the window      → filtered out (same response).
+    * Subject filter on a subject we have nothing for → empty subjects array.
+    * Invalid teacher UUID                 → 404 (different from "no content"
+      so admins can debug, but the public client just treats both the same).
+- The rotation is *deterministic*: two clients hitting the endpoint at the
+  same instant always get the same active item. We do not hold per-session
+  state.
+
+6. DATABASE DESIGN DECISIONS
+----------------------------
+- All ids are UUIDs (gen_random_uuid()) so they can be generated client-side
+  and pasted into URLs without colliding.
+- `content.uploaded_by` is a hard FK with `on delete cascade` – removing a
+  teacher account removes their content, simplifying GDPR-style erasure.
+- `content_schedule` has a uniq(content_id, slot_id) so re-approving an
+  already-approved row is idempotent.
+- Indexes follow the actual query shapes: status, subject, uploaded_by,
+  (start_time, end_time), and (slot_id, rotation_order) for the rotation pull.
+- `content_views` is the analytics ledger – every public hit logs one row,
+  and `content.view_count` is a denormalised counter for cheap top-N sorting.
+- Row-Level Security is *intentionally* disabled. The Express layer is the
+  trust boundary; clients never reach Supabase directly.
+
+7. FOLDER STRUCTURE
+-------------------
+src/
+  index.js                  - boots Express, mounts routers, error handler
+  controllers/              - thin request/response adapters, no DB access
+  routes/                   - Express Routers + Swagger annotations
+  services/                 - business logic; orchestrates models
+  models/                   - data layer: table names, row typedefs, DAO helpers
+                             over Supabase. Swapping Supabase for raw pg /
+                             Prisma touches only this folder.
+  middlewares/              - auth, RBAC, multer, rate-limit
+  utils/                    - config, db client, redis, storage, errors
+  docs/                     - swagger JSON spec generator
+
+The dependency direction is one-way:
+  routes → controllers → services → models → utils/db
+Controllers never import models or supabase directly; services never import
+the request object. This keeps each layer testable in isolation.
+db/
+  schema.sql                - Postgres / Supabase schema (idempotent)
+  seed.js                   - inserts seed users with bcrypt-hashed passwords
+postman/                    - importable Postman collection
+uploads/                    - default local storage target
+architecture-notes.txt      - this file
+README.md                   - setup, API usage, deployment
+
+This split keeps controllers small (10–20 lines), services testable in
+isolation (no req/res), and routes purely declarative.
+
+8. MIDDLEWARE USAGE
+-------------------
+- `cors()`                              - dev-friendly CORS, tighten in prod.
+- `express.json({ limit: '1mb' })`      - JSON body parser for non-multipart.
+- `express.static(./uploads)`           - serves locally-stored files.
+- `requireAuth`                         - JWT verification.
+- `requireRole(...)`                    - RBAC enforcement.
+- `uploadSingle`                        - multer middleware on the upload route.
+- `publicLiveLimiter`                   - express-rate-limit on /content/live.
+- `errorHandler`                        - terminal middleware turning typed
+                                          errors into clean JSON responses.
+
+9. SCALABILITY APPROACH
+-----------------------
+- Caching: `/content/live/:teacherId` is the hot path. We cache its response
+  in Redis for `LIVE_CACHE_TTL_SECONDS` (default 10s). The TTL is short so
+  rotation transitions remain crisp; if Redis is unavailable the path silently
+  falls through to the database. Approve/reject/upload calls invalidate the
+  per-teacher cache prefix.
+- Rate limiting: `express-rate-limit` keyed on `${ip}:${teacherId}` shields
+  one teacher's URL from abuse without affecting others.
+- Async writes: view-count increments and view-log inserts are fire-and-
+  forget so they don't block the public response.
+- Stateless app: no in-process state; horizontal scaling is just `n` more
+  instances behind a load balancer. JWT is self-contained, no session store.
+- DB: indexed for the rotation query shape; the rotation pull is a single
+  filtered SELECT, easily under 10ms even at 10⁴ rows. For 10⁶+ rows we'd
+  pre-compute "live now" via a materialised view or a job that updates a
+  `currently_live` table every minute (cron + Redis pub/sub). Out of scope.
+- File storage: S3 is the right answer at scale; local disk is for dev only.
+- Future: pushing live content via Server-Sent Events would let students
+  switch instantly when rotation flips, instead of polling. The current
+  architecture already supports this – just publish a Redis channel on every
+  cache invalidation and fan out from there.
